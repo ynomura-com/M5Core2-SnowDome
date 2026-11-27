@@ -1,9 +1,10 @@
-# M5Core2用のスノードーム（Snow Globe)を表示するプログラム
+# M5Stack Core2 用のスノードーム（Snow Globe)を表示するプログラム
 
 <img width="603" height="575" alt="IMG_2628" src="https://github.com/user-attachments/assets/eda90109-a2c1-4e09-90bb-1fec2bc621d8" />
 
 ### M5Stack Core2 でスノードームのような画面を表示するプログラムです。
-雪が重力に従って降りてくるようになっていて、Core2本体の向きに合わせて重力方向に落ちていきます。
+雪が重力に従って降りてくるようになっていて、Core2本体の向きに合わせて重力方向に落ちていきます。<br>
+背景画像は好きが画像に変更することができます。
 
 ### 操作方法
 `microSD` のルートにある `.jpg` / `.jpeg` / `.png` を背景に選べます(任意サイズ可)。
