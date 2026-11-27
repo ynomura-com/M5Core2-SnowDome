@@ -1,14 +1,23 @@
-// M5Stack Core2 Snow Dome
-//  背景は include/bg_image.h (320x240 JPEG) を使用。
-//  画像の変換: tools/img2header.sh 画像ファイル  (macOS)
+// M5Stack Core2 Snow Scene - microSD 背景選択版
+//  microSD のルートにある .jpg / .jpeg / .png を背景に選べます(任意サイズ可)。
+//  SD が無い/未選択のときは include/bg_image.h の内蔵画像を使用。
+//  選んだ画像は記憶され、次回起動時も自動で読み込みます。
+//  - BtnA 長押し : 背景画像の選択画面
+//      選択画面: BtnA=上 / BtnC=下 / BtnB=決定 / BtnB長押し=戻る / 画面タップでも選択可
 //  - 振る(加速度センサ)/ 画面タップ : 雪が舞い上がる
 //  - 本体を傾ける/回転する        : 雪が常に重力方向(下側)へ落ちる
-//  - BtnA : 画面の明るさ切り替え
+//  - BtnA(短く押す) : 画面の明るさ切り替え
 //  - BtnB : そっと雪を降らせる
 //  - BtnC : 雪の量を切り替え (100 / 180 / 260)
 //  - 右上にバッテリー残量(充電中は稲妻表示)
 #include <M5Unified.h>
 #include <math.h>
+#include <SD.h>
+#include <SPI.h>
+#include <Preferences.h>
+#include <esp_heap_caps.h>
+#include <algorithm>
+#include <vector>
 #include "bg_image.h"
 
 namespace {
@@ -256,6 +265,198 @@ void drawScene() {
   drawBattery();
 }
 
+
+// ================= microSD 背景画像 =================
+constexpr size_t MAX_IMG_BYTES = 3 * 1024 * 1024;   // これより大きい画像は読まない
+constexpr int    ROW_H = 22, ROWS = 8, LIST_Y = 26;
+
+std::vector<String> files;     // SD ルートの画像ファイル名
+bool        sdReady = false;
+bool        picking = false;
+int         pickIdx = 0, pickTop = 0;
+String      curName = "";      // 現在の背景(空 = 内蔵)
+String      pickMsg = "";
+Preferences prefs;
+
+bool initSD() {
+  SPI.begin(18, 38, 23, -1);               // Core2: SCK=18, MISO=38, MOSI=23
+  return SD.begin(4, SPI, 25000000);       // CS=GPIO4
+}
+
+void loadBuiltinBg() {
+  bg.fillScreen(TFT_BLACK);
+  bg.drawJpg(BG_IMAGE_JPG, BG_IMAGE_JPG_LEN, 0, 0);
+}
+
+// JPEG の幅・高さを取得(ベースラインのみ対応。プログレッシブは false)
+bool jpegSize(const uint8_t *d, size_t n, int &w, int &h) {
+  size_t i = 2;
+  while (i + 9 < n) {
+    if (d[i] != 0xFF) { i++; continue; }
+    uint8_t m = d[i + 1];
+    if (m == 0xFF) { i++; continue; }
+    if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; }
+    if (m == 0xC0 || m == 0xC1) {
+      h = (d[i + 5] << 8) | d[i + 6];
+      w = (d[i + 7] << 8) | d[i + 8];
+      return true;
+    }
+    if (m >= 0xC2 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) return false;  // progressive等
+    i += 2 + ((d[i + 2] << 8) | d[i + 3]);
+  }
+  return false;
+}
+
+// 画面を覆うように拡大/縮小して中央に描く(はみ出す部分はトリミング)
+bool drawImageCover(const uint8_t *d, size_t n) {
+  bool png = n > 24 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G';
+  int iw = 0, ih = 0;
+  if (png) {
+    iw = ((uint32_t)d[16] << 24) | (d[17] << 16) | (d[18] << 8) | d[19];
+    ih = ((uint32_t)d[20] << 24) | (d[21] << 16) | (d[22] << 8) | d[23];
+  } else if (!jpegSize(d, n, iw, ih)) {
+    return false;
+  }
+  if (iw <= 0 || ih <= 0 || iw > 8192 || ih > 8192) return false;
+
+  float sc = fmaxf((float)W / iw, (float)H / ih);
+  int x = (int)((W - iw * sc) / 2);
+  int y = (int)((H - ih * sc) / 2);
+  bg.fillScreen(TFT_BLACK);
+  return png ? bg.drawPng(d, n, x, y, 0, 0, 0, 0, sc, sc)
+             : bg.drawJpg(d, n, x, y, 0, 0, 0, 0, sc, sc);
+}
+
+bool loadBgFromSD(const String &name) {
+  if (!sdReady) return false;
+  M5.Display.waitDisplay();
+  File f = SD.open("/" + name, FILE_READ);
+  if (!f) return false;
+  size_t size = f.size();
+  if (size < 32 || size > MAX_IMG_BYTES) { f.close(); return false; }
+  uint8_t *buf = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+  if (!buf) { f.close(); return false; }
+  size_t rd = f.read(buf, size);
+  f.close();
+  bool ok = (rd == size) && drawImageCover(buf, size);
+  free(buf);
+  return ok;
+}
+
+void scanFiles() {
+  files.clear();
+  if (!sdReady) return;
+  File root = SD.open("/");
+  if (!root) return;
+  while (true) {
+    File e = root.openNextFile();
+    if (!e) break;
+    if (!e.isDirectory()) {
+      String n = e.name();
+      int slash = n.lastIndexOf('/');
+      if (slash >= 0) n = n.substring(slash + 1);
+      String l = n;
+      l.toLowerCase();
+      if (!n.startsWith(".") &&   // macOS の ._xxx を除外
+          (l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png"))) {
+        files.push_back(n);
+      }
+    }
+    e.close();
+    if (files.size() >= 60) break;
+  }
+  root.close();
+  std::sort(files.begin(), files.end(),
+            [](const String &a, const String &b) { return a.compareTo(b) < 0; });
+}
+
+// 選択を適用。成功したら true
+bool applySelection(int idx) {
+  if (idx == 0) {
+    loadBuiltinBg();
+    curName = "";
+    prefs.putString("bg", "");
+    return true;
+  }
+  String name = files[idx - 1];
+  if (loadBgFromSD(name)) {
+    curName = name;
+    prefs.putString("bg", name);
+    return true;
+  }
+  loadBuiltinBg();
+  curName = "";
+  pickMsg = "読み込み失敗(プログレッシブJPEG/大きすぎ?)";
+  return false;
+}
+
+void openPicker() {
+  if (!sdReady) sdReady = initSD();
+  scanFiles();
+  pickMsg = sdReady ? (files.empty() ? "画像(jpg/png)が見つかりません" : "")
+                    : "SDカードが見つかりません";
+  pickIdx = 0;
+  for (size_t i = 0; i < files.size(); i++)
+    if (files[i] == curName) pickIdx = i + 1;
+  pickTop = 0;
+  picking = true;
+}
+
+void drawPicker() {
+  int total = files.size() + 1;
+  if (pickIdx < pickTop) pickTop = pickIdx;
+  if (pickIdx >= pickTop + ROWS) pickTop = pickIdx - ROWS + 1;
+
+  canvas.fillScreen(TFT_BLACK);
+  canvas.setFont(&fonts::lgfxJapanGothic_12);
+  canvas.setTextDatum(middle_left);
+  canvas.setTextColor(canvas.color565(255, 220, 120));
+  canvas.drawString("背景画像を選択", 8, 12);
+
+  for (int r = 0; r < ROWS; r++) {
+    int i = pickTop + r;
+    if (i >= total) break;
+    int y = LIST_Y + r * ROW_H;
+    bool sel = (i == pickIdx);
+    if (sel) canvas.fillRect(0, y, W, ROW_H, canvas.color565(30, 80, 170));
+    canvas.setTextColor(TFT_WHITE);
+    String label = (i == 0) ? String("(内蔵画像)") : files[i - 1];
+    if ((i == 0 && curName == "") || (i > 0 && files[i - 1] == curName)) label = "* " + label;
+    canvas.drawString(label, 8, y + ROW_H / 2);
+  }
+
+  if (pickMsg.length()) {
+    canvas.setTextColor(canvas.color565(255, 120, 100));
+    canvas.drawString(pickMsg, 8, LIST_Y + ROWS * ROW_H + 8);
+  }
+  canvas.setTextColor(canvas.color565(160, 200, 255));
+  canvas.setTextDatum(middle_center);
+  canvas.drawString("上", 53, 228);
+  canvas.drawString("決定(長押し:戻る)", 160, 228);
+  canvas.drawString("下", 267, 228);
+  canvas.pushSprite(0, 0);
+}
+
+void runPicker() {
+  int total = files.size() + 1;
+  if (M5.BtnA.wasPressed()) { pickIdx = (pickIdx - 1 + total) % total; pickMsg = ""; }
+  if (M5.BtnC.wasPressed()) { pickIdx = (pickIdx + 1) % total; pickMsg = ""; }
+  if (M5.BtnB.wasHold()) { picking = false; return; }
+  if (M5.BtnB.wasClicked()) {
+    drawPicker();   // 読み込み中は画面を更新しておく
+    if (applySelection(pickIdx)) { picking = false; return; }
+  }
+  auto t = M5.Touch.getDetail();
+  if (t.wasPressed() && t.y >= LIST_Y && t.y < LIST_Y + ROWS * ROW_H) {
+    int i = pickTop + (t.y - LIST_Y) / ROW_H;
+    if (i < total) {
+      pickIdx = i;
+      if (applySelection(i)) { picking = false; return; }
+    }
+  }
+  drawPicker();
+}
+
 }  // namespace
 
 void setup() {
@@ -276,7 +477,16 @@ void setup() {
     Serial.println("bg sprite alloc failed");
     while (true) delay(1000);
   }
-  bg.drawJpg(BG_IMAGE_JPG, BG_IMAGE_JPG_LEN, 0, 0);
+  loadBuiltinBg();
+
+  // 前回選んだ SD の画像があれば読み込む
+  prefs.begin("snowdome", false);
+  sdReady = initSD();
+  String saved = prefs.getString("bg", "");
+  if (sdReady && saved.length()) {
+    if (loadBgFromSD(saved)) curName = saved;
+    else loadBuiltinBg();
+  }
 
   randomSeed(esp_random());
   initFlakes(numFlakes);
@@ -285,6 +495,13 @@ void setup() {
 void loop() {
   uint32_t start = millis();
   M5.update();
+
+  if (picking) {
+    runPicker();
+    uint32_t u = millis() - start;
+    if (u < 33) delay(33 - u);
+    return;
+  }
 
   // --- 入力 ---
   float ax = 0, ay = 0, az = 0;
@@ -300,7 +517,9 @@ void loop() {
   auto t = M5.Touch.getDetail();
   if (t.wasPressed() && t.y < H) shake(1.0f);
 
-  if (M5.BtnA.wasPressed()) {
+  if (M5.BtnA.wasHold()) {
+    openPicker();
+  } else if (M5.BtnA.wasClicked()) {
     brightIdx = (brightIdx + 1) % 4;
     M5.Display.setBrightness(BRIGHT[brightIdx]);
   }
