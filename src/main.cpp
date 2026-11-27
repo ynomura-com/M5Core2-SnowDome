@@ -1,4 +1,4 @@
-// M5Stack Core2 Snow Scene - 背景画像差し替え版
+// M5Stack Core2 Snow Dome
 //  背景は include/bg_image.h (320x240 JPEG) を使用。
 //  画像の変換: tools/img2header.sh 画像ファイル  (macOS)
 //  - 振る(加速度センサ)/ 画面タップ : 雪が舞い上がる
